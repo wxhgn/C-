@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package llm;
+
+// 与现有聊天服务一致的双向流式接口。
+// 如果你项目里已经有 llm_chat.proto，直接用你那份，字段名保持下面这些即可：
+//   ChatRequest : role, content, temperature, top_p, max_predict, reset_session
+//   ChatResponse: piece, is_end, is_error, error_msg
+service LlmChatService {
+  rpc ChatStream(stream ChatRequest) returns (stream ChatResponse);
+}
+
+message ChatRequest {
+  string role          = 1;
+  string content       = 2;
+  float  temperature   = 3;
+  float  top_p         = 4;
+  int32  max_predict   = 5;
+  bool   reset_session = 6;
+}
+
+message ChatResponse {
+  string piece     = 1;
+  bool   is_end    = 2;
+  bool   is_error  = 3;
+  string error_msg = 4;
+}

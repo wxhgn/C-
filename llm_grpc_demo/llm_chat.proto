@@ -1,0 +1,24 @@
+syntax = "proto3";
+package llm;
+option cc_generic_services = false;
+
+service LlmChatService {
+  // 双向流：客户端持续发消息，服务端持续返回流式片段
+  rpc ChatStream(stream ChatRequest) returns (stream ChatResponse);
+}
+
+message ChatRequest {
+  string role = 1;          // user / assistant / system
+  string content = 2;
+  bool reset_session = 3;   // true：销毁当前KV会话，新建对话
+  float temperature = 4;
+  float top_p = 5;
+  int32 max_predict = 6;
+}
+
+message ChatResponse {
+  string piece = 1;         // 单token转出来的文本片段
+  bool is_end = 2;          // 本轮回答结束（命中EOG）
+  bool is_error = 3;
+  string error_msg = 4;
+}

@@ -1,0 +1,4 @@
+/home/xh/llama.cpp/llm_grpc_demo/build/CMakeFiles/server.dir
+/home/xh/llama.cpp/llm_grpc_demo/build/CMakeFiles/client.dir
+/home/xh/llama.cpp/llm_grpc_demo/build/CMakeFiles/edit_cache.dir
+/home/xh/llama.cpp/llm_grpc_demo/build/CMakeFiles/rebuild_cache.dir

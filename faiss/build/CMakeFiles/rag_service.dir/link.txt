@@ -1,0 +1,2 @@
+/usr/bin/ar qc librag_service.a CMakeFiles/rag_service.dir/rag_service.cpp.o
+/usr/bin/ranlib librag_service.a

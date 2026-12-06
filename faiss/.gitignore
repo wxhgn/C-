@@ -1,0 +1,6 @@
+build/
+*.idx
+*.so
+*.out
+.vscode/
+.idea/

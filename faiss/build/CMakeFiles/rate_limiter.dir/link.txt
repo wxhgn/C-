@@ -1,0 +1,2 @@
+/usr/bin/ar qc librate_limiter.a CMakeFiles/rate_limiter.dir/rate_limiter.cpp.o
+/usr/bin/ranlib librate_limiter.a
