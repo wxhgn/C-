@@ -36,6 +36,7 @@
 #include "llm_chat.grpc.pb.h"
 
 #include "rag_service.h"
+#include "inference_core.h"
 #include "redis_cache.h"
 #include "rate_limiter.h"
 #include "app_log.h"
@@ -80,15 +81,17 @@ static void free_ctx(Session& s) {
 
 // last_user_override：本轮检索增强后的 prompt。
 // 只覆盖“最后一条用户消息”的内容用于生成，Session 里存的仍是原始问题。
-static std::vector<llama_chat_message> build_messages(const Session& s,
-                                                       const std::string* last_user_override) {
+// storage 必须由调用方持有到 msgs 用完为止：llama_chat_message 里只是 c_str 指针。
+// 纯逻辑在 infer::buildMessages，单测不需要 llama.h。
+static std::vector<llama_chat_message> build_messages(
+        const Session& s,
+        const std::string* last_user_override,
+        std::vector<infer::ChatMessage>& storage) {
+    storage = infer::buildMessages(s.roles, s.contents, last_user_override);
     std::vector<llama_chat_message> msgs;
-    for (size_t i = 0; i < s.roles.size(); ++i) {
-        const bool is_last = (i + 1 == s.contents.size());
-        const char* text = (last_user_override && is_last)
-                         ? last_user_override->c_str()
-                         : s.contents[i].c_str();
-        msgs.push_back({s.roles[i].c_str(), text});
+    msgs.reserve(storage.size());
+    for (auto& m : storage) {
+        msgs.push_back({m.role.c_str(), m.content.c_str()});
     }
     return msgs;
 }
@@ -134,8 +137,9 @@ static Status run_infer(Session& sess,
     int32_t n_fmt = 0;
     int n_prompt = 0;
     std::vector<llama_chat_message> msgs;
+    std::vector<infer::ChatMessage> msg_storage;  // 保活 msgs 里的 c_str
     for (int guard = 0; guard < 128; ++guard) {
-        msgs = build_messages(sess, last_user_override);
+        msgs = build_messages(sess, last_user_override, msg_storage);
         n_fmt = llama_chat_apply_template(tmpl, msgs.data(), msgs.size(),
                                           true, fmt_buf.data(), (int32_t)fmt_buf.size());
         if (n_fmt > (int32_t)fmt_buf.size()) {
@@ -150,10 +154,12 @@ static Status run_infer(Session& sess,
         if (n_prompt <= 0) {
             return send_error(stream, "tokenize get zero tokens", StatusCode::INVALID_ARGUMENT);
         }
-        if (n_prompt + sess.max_predict > (int)sess.n_ctx && sess.contents.size() > 2) {
+        const std::size_t drop = infer::trimCountNeeded(
+            n_prompt, sess.max_predict, static_cast<int>(sess.n_ctx), sess.contents.size());
+        if (drop) {
             // 超长则裁掉最旧的一问一答
-            sess.roles.erase(sess.roles.begin(), sess.roles.begin() + 2);
-            sess.contents.erase(sess.contents.begin(), sess.contents.begin() + 2);
+            sess.roles.erase(sess.roles.begin(), sess.roles.begin() + drop);
+            sess.contents.erase(sess.contents.begin(), sess.contents.begin() + drop);
             continue;
         }
         break;
@@ -298,10 +304,9 @@ public:
                          << " answer_bytes=" << cached_answer.size()
                          << " q=\"" << q_short << "\"");
                 // 按 24 字节切片回传，客户端看到的效果和实时生成一致
-                const std::size_t step = 24;
-                for (std::size_t i = 0; i < cached_answer.size(); i += step) {
+                for (const auto& piece : infer::splitPieces(cached_answer, 24)) {
                     ChatResponse rsp;
-                    rsp.set_piece(cached_answer.substr(i, step));
+                    rsp.set_piece(piece);
                     rsp.set_is_end(false);
                     if (!stream->Write(rsp)) break;
                 }
@@ -382,10 +387,7 @@ public:
                 }
             } catch (const std::exception& e) {
                 // 本轮失败就回滚刚写入的用户消息，避免历史里出现连续两个 user
-                while (sess.contents.size() >= history_mark) {
-                    sess.roles.pop_back();
-                    sess.contents.pop_back();
-                }
+                infer::rollbackHistory(sess.roles, sess.contents, history_mark);
                 LOG_ERROR("[error] req#" << req_id << " stage=" << stage
                           << " exception: " << e.what());
                 send_error(stream, std::string("RAG error: ") + e.what(), StatusCode::INTERNAL);
@@ -407,18 +409,7 @@ static std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-// 解析 "--rate capacity:rate"，如 "10:2" = 容量10、每秒补2个
-static bool parse_rate(const std::string& s, double& cap, double& rps) {
-    const std::size_t colon = s.find(':');
-    if (colon == std::string::npos) return false;
-    try {
-        cap = std::stod(s.substr(0, colon));
-        rps = std::stod(s.substr(colon + 1));
-    } catch (...) {
-        return false;
-    }
-    return true;
-}
+// --rate 的解析已抽到 infer::parseRate，单测可以脱离 gRPC 覆盖。
 
 void RunServer(const std::string& embed_model, const std::string& chat_model,
                const std::string& addr, const std::string& doc_path,
@@ -512,13 +503,13 @@ int main(int argc, char** argv) {
         } else if (a.rfind("--redis=", 0) == 0) {
             redis_addr = a.substr(std::string("--redis=").size());
         } else if (a == "--rate" && i + 1 < argc) {
-            if (!parse_rate(argv[++i], rate_capacity, rate_per_sec)) {
+            if (!infer::parseRate(argv[++i], rate_capacity, rate_per_sec)) {
                 std::cerr << "bad --rate, expected capacity:rate (e.g. 10:2)\n";
                 return 1;
             }
         } else if (a.rfind("--rate=", 0) == 0) {
-            if (!parse_rate(a.substr(std::string("--rate=").size()),
-                            rate_capacity, rate_per_sec)) {
+            if (!infer::parseRate(a.substr(std::string("--rate=").size()),
+                                  rate_capacity, rate_per_sec)) {
                 std::cerr << "bad --rate, expected capacity:rate (e.g. 10:2)\n";
                 return 1;
             }

@@ -10,12 +10,18 @@ find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
 find_package(FAISS CONFIG REQUIRED)
 
+enable_testing()
+
 # 不同版本的 FAISS 导出的 target 名字不一样，两个都兼容一下
 if(TARGET faiss::faiss)
   set(FAISS_TARGET faiss::faiss)
 else()
   set(FAISS_TARGET faiss)
 endif()
+
+# 推理模块里的纯逻辑：无模型依赖，单元测试直接链接这个库
+add_library(inference_core STATIC inference_core.cpp)
+target_include_directories(inference_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # ============================================================
 # 目标 1：FAISS 基础示例
@@ -142,6 +148,7 @@ if(_llama_target OR (_llama_inc AND _llama_libs))
     target_include_directories(rag_service PRIVATE ${_llama_inc})
   endif()
   target_link_libraries(rag_service PUBLIC
+    inference_core
     ${FAISS_TARGET}
     ${_llama_target}
     ${_llama_libs}
@@ -301,4 +308,72 @@ else()
     "llama.cpp 未找到，跳过 rag_service / rag_demo。\n"
     "试试：cmake -S . -B build -DLLAMA_CPP_DIR=/home/xh/llama.cpp\n"
     "若之前配置过，先删掉 build 目录再试（find_* 结果会被缓存）。")
+endif()
+
+# ============================================================
+# 目标 4：GTest 单元测试
+#   test_inference_core : 纯逻辑，不装模型、不装 gRPC 也能跑
+#   test_rag_service    : 真实模型；模型缺失时自动 GTEST_SKIP
+# ============================================================
+find_package(GTest QUIET)
+
+set(_gtest_libs "")
+set(_gtest_extra_inc "")
+
+if(GTest_FOUND)
+  if(TARGET GTest::gtest_main)
+    set(_gtest_libs GTest::gtest_main)
+  elseif(TARGET GTest::Main AND TARGET GTest::GTest)
+    set(_gtest_libs GTest::Main GTest::GTest)
+  elseif(GTEST_MAIN_LIBRARIES AND GTEST_LIBRARIES)
+    set(_gtest_libs ${GTEST_MAIN_LIBRARIES} ${GTEST_LIBRARIES})
+  endif()
+else()
+  # 回退：手动定位，兼容只装了头文件和静态库的发行版
+  find_path(_gtest_h NAMES gtest/gtest.h PATHS /usr/local/include /usr/include)
+  find_library(_gtest_a NAMES gtest PATHS /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu)
+  find_library(_gtest_main_a NAMES gtest_main PATHS /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu)
+  if(_gtest_h AND _gtest_a AND _gtest_main_a)
+    if(NOT TARGET GTest::gtest)
+      add_library(GTest::gtest STATIC IMPORTED)
+      set_target_properties(GTest::gtest PROPERTIES
+        IMPORTED_LOCATION "${_gtest_a}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_gtest_h}")
+    endif()
+    if(NOT TARGET GTest::gtest_main)
+      add_library(GTest::gtest_main STATIC IMPORTED)
+      set_target_properties(GTest::gtest_main PROPERTIES
+        IMPORTED_LOCATION "${_gtest_main_a}"
+        INTERFACE_LINK_LIBRARIES GTest::gtest)
+    endif()
+    set(_gtest_libs GTest::gtest_main)
+    set(_gtest_extra_inc "${_gtest_h}")
+  endif()
+endif()
+
+if(_gtest_libs)
+  add_executable(test_inference_core test_inference_core.cpp)
+  target_include_directories(test_inference_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" ${_gtest_extra_inc})
+  target_link_libraries(test_inference_core PRIVATE
+    inference_core ${_gtest_libs} Threads::Threads)
+  add_test(NAME inference_core COMMAND test_inference_core)
+
+  if(TARGET rag_service)
+    add_executable(test_rag_service test_rag_service.cpp)
+    target_include_directories(test_rag_service PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}" ${_gtest_extra_inc})
+    target_link_libraries(test_rag_service PRIVATE
+      rag_service ${_gtest_libs} Threads::Threads)
+    add_test(NAME rag_service_integration COMMAND test_rag_service)
+  endif()
+
+  message(STATUS "已启用 GTest：test_inference_core；"
+                 "若 rag_service 可用则同时构建 test_rag_service")
+else()
+  message(WARNING
+    "未找到 GTest，跳过单元测试。安装：sudo apt install libgtest-dev cmake\n"
+    "若 /usr/lib 下没有 libgtest.a：cd /usr/src/googletest && "
+    "sudo cmake -S . -B build && sudo cmake --build build --target install\n"
+    "装完删掉 build 目录重新 cmake（find_* 结果会被缓存）。")
 endif()
